@@ -63,9 +63,6 @@ namespace CpuTempApp
             WriteLog($"=== CpuTempApp SensorService started at {DateTime.Now} ===\n" +
                      $"ShowCpu={showCpu}, ShowGpu={showGpu}");
 
-            // Kick off HWiNFO64 discovery + launch on a pool thread so we don't block UI
-            ThreadPool.QueueUserWorkItem(_ => HWiNFOReader.EnsureRunning());
-
             sensorThread = new Thread(SensorLoop)
             {
                 IsBackground = false,

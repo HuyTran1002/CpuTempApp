@@ -86,10 +86,15 @@ namespace CpuTempApp
         public  static           HWiNFOStatus Status => _status;
 
         // ── Auto-launch and health monitoring ───────────────────────────────
+        private static readonly object   _launchLock         = new object();
         private static volatile bool     _launchAttempted    = false;
+        private static volatile bool     _isRestarting       = false;
+        private static DateTime          _lastLaunchTime     = DateTime.MinValue;
         private static string             _exePath            = null;
         private static DateTime?          _runningSince       = null;
         private static int                _deadlockPollCount  = 0;
+        private const int                MaxDeadlockPolls     = 120; // 120 × 500ms = 60s
+        private static readonly TimeSpan LaunchCooldown      = TimeSpan.FromSeconds(15);
         private static readonly TimeSpan MaxContinuousUptime = TimeSpan.FromHours(11.5); // Restart before 12h free limit
 
         // ── Registry paths HWiNFO64 uses for its settings ──────────────────
@@ -118,6 +123,8 @@ namespace CpuTempApp
         /// </summary>
         public static void EnsureRunning()
         {
+            if (_isRestarting) return;
+
             // If already live, nothing to do
             if (IsSharedMemoryLive())
             {
@@ -127,54 +134,76 @@ namespace CpuTempApp
                 return;
             }
 
-            _exePath = FindHWiNFO64Exe();
+            string exeToLaunch = null;
 
-            if (_exePath == null)
+            lock (_launchLock)
             {
-                _status = HWiNFOStatus.NotInstalled;
-                Log("[HWiNFO] Not installed — could not find HWiNFO64.exe");
-                return;
-            }
+                if (_isRestarting) return;
 
-            Log($"[HWiNFO] Found at: {_exePath}");
-
-            // Write shared-memory registry key and INI so HWiNFO starts fully automated
-            EnableSharedMemoryInRegistry();
-
-            if (IsHWiNFOProcessRunning())
-            {
-                // Process is running but shared memory isn't live yet
-                Log("[HWiNFO] Process already running; waiting for shared memory…");
-                _status = HWiNFOStatus.Launching;
-                StartWatchdog();
-            }
-            else if (!_launchAttempted)
-            {
-                _launchAttempted = true;
-                _status = HWiNFOStatus.Launching;
-                Log("[HWiNFO] Launching HWiNFO64 (minimized, silent via INI/Registry)...");
-
-                // Launch on background thread so we don't block the sensor thread
-                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                if (IsSharedMemoryLive())
                 {
-                    try
-                    {
-                        var psi = new ProcessStartInfo(_exePath)
-                        {
-                            WorkingDirectory = Path.GetDirectoryName(_exePath),
-                            Arguments       = "", // Note: Command-line parameters are HWiNFO Pro only. Free version uses INI/Registry.
-                            UseShellExecute = true,
-                            WindowStyle     = ProcessWindowStyle.Minimized
-                        };
-                        Process.Start(psi);
-                        StartWatchdog();
-                    }
-                    catch (Exception ex)
-                    {
-                        Log($"[HWiNFO] Launch failed: {ex.Message}");
-                    }
-                });
+                    _status = HWiNFOStatus.Running;
+                    if (!_runningSince.HasValue) _runningSince = DateTime.UtcNow;
+                    _deadlockPollCount = 0;
+                    return;
+                }
+
+                _exePath = FindHWiNFO64Exe();
+
+                if (_exePath == null)
+                {
+                    _status = HWiNFOStatus.NotInstalled;
+                    Log("[HWiNFO] Not installed — could not find HWiNFO64.exe");
+                    return;
+                }
+
+                if (IsHWiNFOProcessRunning())
+                {
+                    // Process is running but shared memory isn't live yet
+                    Log($"[HWiNFO] Found at: {_exePath}");
+                    Log("[HWiNFO] Process already running; waiting for shared memory…");
+                    _status = HWiNFOStatus.Launching;
+                    StartWatchdog();
+                    return;
+                }
+
+                if (_launchAttempted && (DateTime.UtcNow - _lastLaunchTime) < LaunchCooldown)
+                {
+                    return;
+                }
+
+                Log($"[HWiNFO] Found at: {_exePath}");
+
+                // Write shared-memory registry key and INI so HWiNFO starts fully automated
+                EnableSharedMemoryInRegistry();
+
+                _launchAttempted = true;
+                _lastLaunchTime = DateTime.UtcNow;
+                _status = HWiNFOStatus.Launching;
+                exeToLaunch = _exePath;
+                Log("[HWiNFO] Launching HWiNFO64 (minimized, silent via INI/Registry)...");
             }
+
+            // Launch on background thread so we don't block the sensor thread
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(exeToLaunch)
+                    {
+                        WorkingDirectory = Path.GetDirectoryName(exeToLaunch),
+                        Arguments       = "", // Note: Command-line parameters are HWiNFO Pro only. Free version uses INI/Registry.
+                        UseShellExecute = true,
+                        WindowStyle     = ProcessWindowStyle.Minimized
+                    };
+                    Process.Start(psi);
+                    StartWatchdog();
+                }
+                catch (Exception ex)
+                {
+                    Log($"[HWiNFO] Launch failed: {ex.Message}");
+                }
+            });
         }
 
         /// <summary>
@@ -184,6 +213,8 @@ namespace CpuTempApp
         /// </summary>
         public static bool CheckStatus()
         {
+            if (_isRestarting) return false;
+
             if (IsSharedMemoryLive())
             {
                 if (_status != HWiNFOStatus.Running)
@@ -193,6 +224,7 @@ namespace CpuTempApp
                 }
                 _status = HWiNFOStatus.Running;
                 _deadlockPollCount = 0;
+                _launchAttempted = false;
 
                 // Proactive refresh before 12h free limit expires
                 if (_runningSince.HasValue && (DateTime.UtcNow - _runningSince.Value) > MaxContinuousUptime)
@@ -216,11 +248,11 @@ namespace CpuTempApp
                 return false;
             }
 
-            // If process is running but shared memory refuses to appear for ~20 poll cycles (~10s)
+            // If process is running but shared memory refuses to appear for ~120 poll cycles (~60s)
             if (IsHWiNFOProcessRunning())
             {
                 _deadlockPollCount++;
-                if (_deadlockPollCount > 20)
+                if (_deadlockPollCount > MaxDeadlockPolls)
                 {
                     Log("[HWiNFO] Process stuck without shared memory — restarting silently...");
                     _deadlockPollCount = 0;
@@ -231,8 +263,11 @@ namespace CpuTempApp
             else
             {
                 _deadlockPollCount = 0;
-                _launchAttempted = false;
-                EnsureRunning();
+                if ((DateTime.UtcNow - _lastLaunchTime) >= LaunchCooldown)
+                {
+                    _launchAttempted = false;
+                    EnsureRunning();
+                }
             }
 
             return false;
@@ -243,6 +278,12 @@ namespace CpuTempApp
         /// </summary>
         public static void RestartHWiNFO()
         {
+            lock (_launchLock)
+            {
+                if (_isRestarting) return;
+                _isRestarting = true;
+            }
+
             System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
@@ -256,12 +297,18 @@ namespace CpuTempApp
 
                     _runningSince = null;
                     _launchAttempted = false;
+                    _lastLaunchTime = DateTime.MinValue;
                     _status = HWiNFOStatus.Launching;
+                    _isRestarting = false;
                     EnsureRunning();
                 }
                 catch (Exception ex)
                 {
                     Log($"[HWiNFO] Restart failed: {ex.Message}");
+                }
+                finally
+                {
+                    _isRestarting = false;
                 }
             });
         }
@@ -659,6 +706,9 @@ namespace CpuTempApp
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
         private const uint BM_CLICK    = 0x00F5;
         private const uint BM_SETCHECK = 0x00F1;
         private const uint WM_KEYDOWN  = 0x0100;
@@ -679,7 +729,7 @@ namespace CpuTempApp
                     Log("[HWiNFO Watchdog] Started background window watchdog.");
                     var sw = Stopwatch.StartNew();
 
-                    while (sw.ElapsedMilliseconds < 25000 && !IsSharedMemoryLive())
+                    while (sw.ElapsedMilliseconds < 60000 && !IsSharedMemoryLive())
                     {
                         var hwProcs = Process.GetProcessesByName("HWiNFO64")
                             .Concat(Process.GetProcessesByName("HWiNFO32"))
@@ -695,9 +745,14 @@ namespace CpuTempApp
                                     GetWindowThreadProcessId(hWnd, out uint wPid);
                                     if (wPid == pid)
                                     {
+                                        if (!IsWindowVisible(hWnd)) return true;
+
                                         var titleSb = new System.Text.StringBuilder(256);
                                         GetWindowText(hWnd, titleSb, 256);
                                         string title = titleSb.ToString();
+
+                                        if (title.Equals("HWiNFO_CommDlg", StringComparison.OrdinalIgnoreCase))
+                                            return true;
 
                                         var classSb = new System.Text.StringBuilder(256);
                                         GetClassName(hWnd, classSb, 256);
