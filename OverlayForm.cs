@@ -35,6 +35,12 @@ namespace CpuTempApp
         }
         
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const int WS_EX_TOPMOST = 0x00000008;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_SHOWWINDOW = 0x0040;
@@ -42,13 +48,13 @@ namespace CpuTempApp
         private Label cpuLabel;
         private Label gpuLabel;
         private System.Windows.Forms.Timer pollTimer;
-        private System.Threading.Timer topmostTimer;
+        private System.Windows.Forms.Timer topmostTimer;
         private volatile bool settingsChanged = false;
         private float? lastCpu;
         private float? lastGpu;
         private bool gpuJustEnabled = false;  // Track if GPU was just enabled
         private bool cpuJustEnabled = false;  // Track if CPU was just enabled
-        private const int ActiveIntervalMs = 500;   // 500ms UI update (reads from SensorService cache which polls at 500ms)
+        private const int ActiveIntervalMs = 1000;  // 1000ms UI update (matches SensorService poll interval)
         private const int IdleIntervalMs = 5000;   // slower when idle to save CPU
         private Queue<float> cpuBuffer = new Queue<float>(3); // 3-sample buffer for smooth but responsive readings
         private Queue<float> gpuBuffer = new Queue<float>(3); // 3-sample buffer for smooth but responsive readings
@@ -57,25 +63,25 @@ namespace CpuTempApp
         
         // For dragging the overlay
         private bool isDragging = false;
-
-            // --- Thêm biến kiểm tra label bị đơ ---
-            private System.Threading.Timer labelCheckTimer;
-            private string lastCpuLabelText = null;
-            private string lastGpuLabelText = null;
-            private DateTime lastCpuLabelUpdate = DateTime.Now;
-            private DateTime lastGpuLabelUpdate = DateTime.Now;
-            private const int LabelFreezeTimeoutMs = 3000; // 3 giây không đổi sẽ làm mới
         private Point dragStartPoint;
         private double originalOpacity = 1.0; // Track original opacity
-        public bool isPositionLocked = true;  // Position locked by default (prevent accidental drag)
+        private bool _isPositionLocked = true;
+        public bool isPositionLocked
+        {
+            get => _isPositionLocked;
+            set
+            {
+                _isPositionLocked = value;
+                UpdateClickThrough();
+            }
+        }
         
-        // Color feedback system (smooth, lightweight)
-        private System.Threading.Timer colorResetTimer;
-            // Used to track how long CPU temp is missing
-            private DateTime? lastCpuNullTime = null;
-            // Used to track how long GPU temp is missing
-            private DateTime? lastGpuNullTime = null;
-        private DateTime lastColorChangeTime = DateTime.MinValue;
+        // Color feedback system (one-shot UI timer, zero idle wakeups)
+        private System.Windows.Forms.Timer colorResetTimer;
+        // Used to track how long CPU temp is missing
+        private DateTime? lastCpuNullTime = null;
+        // Used to track how long GPU temp is missing
+        private DateTime? lastGpuNullTime = null;
         private const int ColorFeedbackDurationMs = 150;
 
         // Overlay no longer creates a tray icon; ControlForm owns the tray icon.
@@ -98,17 +104,11 @@ namespace CpuTempApp
             // Set extended window style for layered window
             try
             {
-                const int WS_EX_LAYERED = 0x00080000;      // Layered window
-                const int WS_EX_TOPMOST = 0x00000008;      // Always on top
-                const int WS_EX_TRANSPARENT = 0x00000020;  // Click-through (disabled for dragging)
-                const int WS_EX_NOACTIVATE = 0x08000000;   // Don't activate when clicked
-                const int WS_EX_TOOLWINDOW = 0x00000080;   // Tool window (not in alt-tab)
-                const int GWL_EXSTYLE = -20;
-                
                 // Get current style and set LAYERED + TOPMOST + NOACTIVATE + TOOLWINDOW
                 int currentStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
                 SetWindowLong(this.Handle, GWL_EXSTYLE, currentStyle | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
-                
+                UpdateClickThrough();
+
                 // Force to HWND_TOPMOST with no activation
                 SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
@@ -225,29 +225,38 @@ namespace CpuTempApp
             }
 
             AppSettings.SettingsChanged += OnSettingsChanged;
-            // Sử dụng System.Threading.Timer để cập nhật nhiệt độ, tránh phụ thuộc UI thread
-            pollTimer = null;
-            var pollThreadingTimer = new System.Threading.Timer(_ =>
+
+            pollTimer = new System.Windows.Forms.Timer { Interval = ActiveIntervalMs };
+            pollTimer.Tick += (s, e) => PollTimerCallback(null);
+            pollTimer.Start();
+
+            // Re-assert topmost gently on UI thread every 3s without forcing SWP_SHOWWINDOW
+            topmostTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            topmostTimer.Tick += (s, e) => ReassertTopmost(null);
+            topmostTimer.Start();
+
+            // One-shot color reset timer - only runs when a temperature value changes
+            colorResetTimer = new System.Windows.Forms.Timer { Interval = ColorFeedbackDurationMs };
+            colorResetTimer.Tick += ColorResetTick;
+
+            PollTimerCallback(null);
+        }
+
+        private void UpdateClickThrough()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
             {
-                try
+                int style = GetWindowLong(this.Handle, GWL_EXSTYLE);
+                int updated = _isPositionLocked
+                    ? (style | WS_EX_TRANSPARENT)
+                    : (style & ~WS_EX_TRANSPARENT);
+                if (updated != style)
                 {
-                    // Đảm bảo cập nhật UI đúng thread
-                    if (this.IsHandleCreated && !this.IsDisposed)
-                    {
-                        this.BeginInvoke((Action)(() => PollTimerCallback(null)));
-                    }
+                    SetWindowLong(this.Handle, GWL_EXSTYLE, updated);
                 }
-                catch { }
-            }, null, 0, ActiveIntervalMs);
-
-            // Timer to re-assert topmost status every 500ms (helps with fullscreen apps)
-            topmostTimer = new System.Threading.Timer(ReassertTopmost, null, 500, 500);
-
-            // Color reset timer - runs every 50ms to reset colors when needed
-            colorResetTimer = new System.Threading.Timer(ColorResetCallback, null, 50, 50);
-
-            // Timer kiểm tra label bị đơ
-            labelCheckTimer = new System.Threading.Timer(LabelFreezeCheckCallback, null, 2000, 2000);
+            }
+            catch { }
         }
 
         
@@ -321,13 +330,13 @@ namespace CpuTempApp
 
         private void ReassertTopmost(object state)
         {
-            if (this.IsDisposed || !this.IsHandleCreated)
+            if (!this.Visible || isDragging || this.IsDisposed || !this.IsHandleCreated)
                 return;
 
             try
             {
-                // Re-enforce topmost position
-                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                // Re-enforce topmost position without SWP_SHOWWINDOW to avoid breaking DirectFlip
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
             }
             catch { }
         }
@@ -428,20 +437,14 @@ namespace CpuTempApp
                     {
                         cpuLabel.Text = $"CPU: {displayCpu.Value,5:F1}°C";
                         cpuJustEnabled = false;
-                            lastCpuLabelText = cpuLabel.Text;
-                            lastCpuLabelUpdate = DateTime.Now;
                     }
                     else if (cpuJustEnabled)
                     {
                         cpuLabel.Text = "CPU: --°C";
-                            lastCpuLabelText = cpuLabel.Text;
-                            lastCpuLabelUpdate = DateTime.Now;
                     }
                     else
                     {
                         cpuLabel.Text = "CPU: N/A";
-                            lastCpuLabelText = cpuLabel.Text;
-                            lastCpuLabelUpdate = DateTime.Now;
                     }
                     cpuLabel.Visible = true;
                 }
@@ -456,20 +459,14 @@ namespace CpuTempApp
                     {
                         gpuLabel.Text = $"GPU: {displayGpu.Value,5:F1}°C";
                         gpuJustEnabled = false;
-                            lastGpuLabelText = gpuLabel.Text;
-                            lastGpuLabelUpdate = DateTime.Now;
                     }
                     else if (gpuJustEnabled)
                     {
                         gpuLabel.Text = "GPU: --°C";
-                            lastGpuLabelText = gpuLabel.Text;
-                            lastGpuLabelUpdate = DateTime.Now;
                     }
                     else
                     {
                         gpuLabel.Text = "GPU: N/A";
-                            lastGpuLabelText = gpuLabel.Text;
-                            lastGpuLabelUpdate = DateTime.Now;
                     }
                     gpuLabel.Visible = true;
                 }
@@ -482,12 +479,15 @@ namespace CpuTempApp
                 if (cpuChanged)
                 {
                     cpuLabel.ForeColor = Color.FromArgb(0, 255, 255); // Cyan highlight
-                    lastColorChangeTime = DateTime.Now;
                 }
                 if (gpuChanged)
                 {
                     gpuLabel.ForeColor = Color.FromArgb(0, 255, 255); // Cyan highlight
-                    lastColorChangeTime = DateTime.Now;
+                }
+                if (cpuChanged || gpuChanged)
+                {
+                    colorResetTimer.Stop();
+                    colorResetTimer.Start();
                 }
 
                 // Update GPU position after CPU width changes
@@ -537,69 +537,6 @@ namespace CpuTempApp
             return Math.Abs(a.Value - b.Value) < 0.1f; // faster response like AIDA64
         }
 
-            // Hàm kiểm tra label bị đơ
-            private void LabelFreezeCheckCallback(object state)
-            {
-                try
-                {
-                    if (this.IsHandleCreated && !this.IsDisposed)
-                    {
-                        this.BeginInvoke((Action)(() =>
-                        {
-                            // Lấy feedback thực tế từ SensorService (giống logic cập nhật label)
-                            float? feedbackCpu = SensorService.GetCachedCpuTemp();
-                            float? feedbackGpu = SensorService.GetCachedGpuTemp();
-
-                            // Kiểm tra CPU label
-                            if (AppSettings.ShowCpu)
-                            {
-                                string currentText = cpuLabel.Text;
-                                if (currentText == lastCpuLabelText)
-                                {
-                                    // Không đổi text, kiểm tra timeout
-                                    if ((DateTime.Now - lastCpuLabelUpdate).TotalMilliseconds > LabelFreezeTimeoutMs)
-                                    {
-                                        // Nếu feedback khác với label hoặc label bị đơ, làm mới
-                                        string expected = feedbackCpu.HasValue ? $"CPU: {feedbackCpu.Value,5:F1}°C" : (feedbackCpu == null ? "CPU: --°C" : "CPU: N/A");
-                                        if (currentText != expected)
-                                            cpuLabel.Text = expected;
-                                        lastCpuLabelUpdate = DateTime.Now;
-                                    }
-                                }
-                                else
-                                {
-                                    lastCpuLabelText = currentText;
-                                    lastCpuLabelUpdate = DateTime.Now;
-                                }
-                            }
-
-                            // Kiểm tra GPU label
-                            if (AppSettings.ShowGpu)
-                            {
-                                string currentText = gpuLabel.Text;
-                                if (currentText == lastGpuLabelText)
-                                {
-                                    if ((DateTime.Now - lastGpuLabelUpdate).TotalMilliseconds > LabelFreezeTimeoutMs)
-                                    {
-                                        string expected = feedbackGpu.HasValue ? $"GPU: {feedbackGpu.Value,5:F1}°C" : (feedbackGpu == null ? "GPU: --°C" : "GPU: N/A");
-                                        if (currentText != expected)
-                                            gpuLabel.Text = expected;
-                                        lastGpuLabelUpdate = DateTime.Now;
-                                    }
-                                }
-                                else
-                                {
-                                    lastGpuLabelText = currentText;
-                                    lastGpuLabelUpdate = DateTime.Now;
-                                }
-                            }
-                        }));
-                    }
-                }
-                catch { }
-            }
-
-        
         // Overlay does not create a tray icon. ControlForm is the single owner of the tray icon.
 
         // Dragging functionality
@@ -680,12 +617,14 @@ namespace CpuTempApp
                 return;
             }
             
-            // Clean up: stop timer, close computer
+            // Clean up timers
             try
             {
-                topmostTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                pollTimer?.Stop();
+                pollTimer?.Dispose();
+                topmostTimer?.Stop();
                 topmostTimer?.Dispose();
-                colorResetTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                colorResetTimer?.Stop();
                 colorResetTimer?.Dispose();
             }
             catch { }
@@ -693,41 +632,35 @@ namespace CpuTempApp
             try { AppSettings.SettingsChanged -= OnSettingsChanged; } catch { }
             base.OnFormClosing(e);
         }
-        
-        // Reset text color after highlight duration
-        private void ColorResetCallback(object state)
+
+        // One-shot reset text color after highlight duration
+        private void ColorResetTick(object sender, EventArgs e)
         {
-            if (DateTime.Now - lastColorChangeTime > TimeSpan.FromMilliseconds(ColorFeedbackDurationMs))
+            colorResetTimer?.Stop();
+            if (IsDisposed) return;
+
+            int highlightArgb = Color.FromArgb(0, 255, 255).ToArgb();
+            if (cpuLabel.ForeColor.ToArgb() == highlightArgb)
             {
-                try
-                {
-                    this.BeginInvoke((Action)(() =>
-                    {
-                        if (cpuLabel.ForeColor.ToArgb() == Color.FromArgb(0, 255, 255).ToArgb())
-                        {
-                            cpuLabel.ForeColor = AppSettings.TextColor;
-                        }
-                        if (gpuLabel.ForeColor.ToArgb() == Color.FromArgb(0, 255, 255).ToArgb())
-                        {
-                            gpuLabel.ForeColor = AppSettings.TextColor;
-                        }
-                    }));
-                }
-                catch { }
+                cpuLabel.ForeColor = AppSettings.TextColor;
+            }
+            if (gpuLabel.ForeColor.ToArgb() == highlightArgb)
+            {
+                gpuLabel.ForeColor = AppSettings.TextColor;
             }
         }
-        
+
         protected override void WndProc(ref Message m)
         {
             // WM_ACTIVATE message - when fullscreen game activated, re-assert our topmost status
             const int WM_ACTIVATE = 0x0006;
-            
+
             if (m.Msg == WM_ACTIVATE)
             {
                 // Re-enforce topmost position when other windows activate
-                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetWindowPos(this.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
             }
-            
+
             base.WndProc(ref m);
         }
     }

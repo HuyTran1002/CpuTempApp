@@ -89,6 +89,7 @@ namespace CpuTempApp
         private static readonly object   _launchLock         = new object();
         private static volatile bool     _launchAttempted    = false;
         private static volatile bool     _isRestarting       = false;
+        private static volatile bool     _launchedByUs       = false;
         private static DateTime          _lastLaunchTime     = DateTime.MinValue;
         private static string             _exePath            = null;
         private static DateTime?          _runningSince       = null;
@@ -197,6 +198,7 @@ namespace CpuTempApp
                         WindowStyle     = ProcessWindowStyle.Minimized
                     };
                     Process.Start(psi);
+                    _launchedByUs = true;
                     StartWatchdog();
                 }
                 catch (Exception ex)
@@ -313,6 +315,14 @@ namespace CpuTempApp
             });
         }
 
+        public static void StopIfLaunchedByUs()
+        {
+            if (!_launchedByUs) return;
+            _launchedByUs = false;
+            Log("[HWiNFO] Stopping HWiNFO64 launched by CpuTempApp...");
+            KillHWiNFOProcesses();
+        }
+
         public static void KillHWiNFOProcesses()
         {
             try
@@ -382,9 +392,8 @@ namespace CpuTempApp
                 {
                     stream.Position = hdr.dwOffsetOfReadingSection + (long)i * readElemSize;
                     stream.Read(rbuf, 0, readElemSize);
+                    if (BitConverter.ToUInt32(rbuf, 0) != READING_TYPE_TEMP) continue;
                     var r = BytesToStruct<HWiNFO_READING_ELEMENT>(rbuf);
-
-                    if (r.tReading != READING_TYPE_TEMP) continue;
 
                     float val = (float)r.Value;
                     if (val < 1f || val > 125f) continue;

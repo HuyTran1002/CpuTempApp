@@ -32,7 +32,7 @@ namespace CpuTempApp
 
         // How long to wait (ms) between launch and first shared-memory check
         private const int LaunchWaitMs     = 8_000;  // HWiNFO64 needs ~8 s to start
-        private const int PollIntervalMs   = 500;
+        private const int PollIntervalMs   = 1_000;
         private const int RetryIntervalMs  = 5_000;  // when waiting for HWiNFO64 to appear
 
         // ── Public accessors ────────────────────────────────────────────────
@@ -66,7 +66,7 @@ namespace CpuTempApp
             sensorThread = new Thread(SensorLoop)
             {
                 IsBackground = false,
-                Priority     = ThreadPriority.AboveNormal,
+                Priority     = ThreadPriority.BelowNormal,
                 Name         = "CpuTempAppSensorThread",
             };
             sensorThread.Start();
@@ -77,6 +77,7 @@ namespace CpuTempApp
         {
             isRunning = false;
             try { sensorThread?.Join(3_000); } catch { }
+            HWiNFOReader.StopIfLaunchedByUs();
         }
 
         /// <summary>Call when sensor settings (show cpu/gpu) change.</summary>
